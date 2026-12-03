@@ -392,13 +392,19 @@ qemu_start() {
 	local kdir=$KERNELS/$KERNEL cpu=host
 	[[ -f $kdir/vmlinuz ]] || die "kernel $KERNEL missing"
 	[[ $ORB_ACCEL == kvm ]] || cpu=max
+	local merge=off
+	if [[ $ORB_KSM == 1 ]]; then
+		merge=on
+		[[ $(cat /sys/kernel/mm/ksm/run 2>/dev/null) == 1 ]] ||
+			log "warning: host KSM is off (/sys/kernel/mm/ksm/run != 1); see systemd/ksm.conf"
+	fi
 	local blk
 	blk=$(jq -nc --arg f "$ODIR/disk.qcow2" \
 		'{driver:"qcow2", "node-name":"top0", discard:"unmap", "detect-zeroes":"unmap",
 		  file:{driver:"file", filename:$f, "aio":"threads"}}')
 	local args=(
 		-name "guest=$OKEY"
-		-machine "$MACHINE,accel=$ORB_ACCEL"
+		-machine "$MACHINE,accel=$ORB_ACCEL,mem-merge=$merge"
 		-cpu "$cpu" -smp "$CPUS" -m "$MEM"
 		-nodefaults -no-user-config -display none
 		-rtc base=utc,clock=host

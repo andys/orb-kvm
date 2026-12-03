@@ -18,10 +18,12 @@ takes under 1 s.
 ```sh
 sudo apt install qemu-system-x86 qemu-utils socat jq zstd
 sudo usermod -aG kvm $USER      # /dev/kvm access for services
+sudo cp systemd/ksm.conf /etc/tmpfiles.d/ksm.conf   # KSM page sharing at boot
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/ksm.conf
 ```
 
 You also need Docker. It's used only to convert the orb OCI image into a
-bootable disk. No root access is needed on the host.
+bootable disk. Apart from the setup above, no root access is needed on the host.
 
 ## Quick start
 
@@ -143,5 +145,11 @@ Amp's `amp projects snapshots delete` does not reach the dispatcher, so run
   next spawn cold-boots them and Amp runs `.agents/resume`.
 - Each orb reserves its RAM size while running. Saved RAM files take only
   the touched pages (typically 100 MB–2 GB compressed).
+- KSM: QEMU marks guest RAM mergeable (`ORB_KSM=1`, `mem-merge=on`), so
+  orbs from the same image share identical pages once ksmd runs on the host
+  (`systemd/ksm.conf`). `qemu_start` warns when `/sys/kernel/mm/ksm/run` is
+  not 1. Watch `/sys/kernel/mm/ksm/pages_sharing` to see the savings. KSM
+  costs some host CPU and allows cross-VM timing side channels; set
+  `ORB_KSM=0` to opt out.
 - x86_64 only as written: the Dockerfile picks the kernel by architecture,
   but `QEMU` and `--platform` are amd64.

@@ -36,6 +36,11 @@ declare -gA ORB_TYPES=(
 # deeper than this many layers, to keep IO fast.
 : "${ORB_MAX_CHAIN:=8}"
 
+# Mark guest RAM as mergeable for KSM (kernel samepage merging), so identical
+# pages across orbs (same image, kernel, libraries) are stored once. The host
+# must also run ksmd: see systemd/ksm.conf. 0 = opt out.
+: "${ORB_KSM:=1}"
+
 # Extra kernel command line for the guest.
 : "${ORB_KERNEL_CMDLINE:=}"
 
