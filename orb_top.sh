@@ -12,8 +12,41 @@ uptime_fmt() {
 	else printf '%dm%02ds' $((s / 60)) $((s % 60)); fi
 }
 
+iec() { numfmt --to=iec --from-unit=1024 "$1"; }
+
+# Host memory from /proc/meminfo (values in KiB). Used = Total - Free - Buffers - Cache,
+# matching free(1); Cache = Cached + SReclaimable.
+host_mem() {
+	local total free buffers cached srecl avail used cache
+	while read -r k v _; do
+		case $k in
+			MemTotal:) total=$v ;; MemFree:) free=$v ;; Buffers:) buffers=$v ;;
+			Cached:) cached=$v ;; SReclaimable:) srecl=$v ;; MemAvailable:) avail=$v ;;
+		esac
+	done </proc/meminfo
+	cache=$((cached + srecl))
+	used=$((total - free - buffers - cache))
+	printf 'HOST  Total %s  Used %s  Free %s  Cache %s  Avail %s\n' \
+		"$(iec "$total")" "$(iec "$used")" "$(iec "$free")" "$(iec $((cache + buffers)))" "$(iec "$avail")"
+}
+
+# KSM: pages_sharing = extra mappings deduplicated onto pages_shared, i.e. pages saved.
+host_ksm() {
+	local k=/sys/kernel/mm/ksm run shared sharing pg_kb
+	[[ -r $k/run ]] || { echo 'KSM   not available'; return; }
+	run=$(<"$k/run") shared=$(<"$k/pages_shared") sharing=$(<"$k/pages_sharing")
+	pg_kb=$(($(getconf PAGESIZE) / 1024))
+	if ((run != 1)) && ((sharing == 0)); then echo 'KSM   off'; return; fi
+	printf 'KSM   Saved %s  Shared %s  (%s)\n' \
+		"$(iec $((sharing * pg_kb)))" "$(iec $((shared * pg_kb)))" \
+		"$( ((run == 1)) && echo running || echo stopped)"
+}
+
 snapshot() {
 	local d n pid etimes rss pcpu count=0
+	host_mem
+	host_ksm
+	echo
 	printf "$FMT" ORB PID CPU MEM RSS UPTIME %CPU
 	for d in "$ORBS"/*/; do
 		n=$(basename "$d")
@@ -24,7 +57,7 @@ snapshot() {
 		read -r etimes rss pcpu < <(ps -o etimes=,rss=,pcpu= -p "$pid") || continue
 		load_vm_env
 		printf "$FMT" "$n" "$pid" "$CPUS" "$MEM" \
-			"$(numfmt --to=iec --from-unit=1024 "$rss")" "$(uptime_fmt "$etimes")" "$pcpu"
+			"$(iec "$rss")" "$(uptime_fmt "$etimes")" "$pcpu"
 		count=$((count + 1))
 	done
 	printf '\n%d running — %s (every %ss, Ctrl-C to quit)\n' "$count" "$(date +%T)" "$INTERVAL"
