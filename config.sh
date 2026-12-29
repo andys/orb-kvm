@@ -26,10 +26,14 @@ declare -gA ORB_TYPES=(
 # Compress memory dumps with zstd when available (smaller, a bit slower).
 : "${ORB_COMPRESS_MEMORY:=1}"
 
-# When Amp saves a project snapshot, also keep the RAM image with it. Forks of
-# such a snapshot would then resume the old thread's processes (including its
-# `amp orb bootstrap`), so this is off for Amp-driven snapshots. `orbctl save
-# --memory` stores memory explicitly regardless of this setting.
+# Compress read-only qcow2 layers (base images and frozen deltas): zstd, zlib
+# (slower to write, for a QEMU built without zstd) or none. The writable overlay
+# is never compressed: qcow2 cannot rewrite compressed clusters in place.
+: "${ORB_DISK_COMPRESSION:=zstd}"
+
+# Allow Amp to resume RAM from an existing memory snapshot (e.g. `orbctl save
+# --memory`). Off by default because this revives the source orb's processes,
+# including its `amp orb bootstrap`. Amp only creates disk-only snapshots.
 : "${ORB_SNAPSHOT_MEMORY:=0}"
 
 # Flatten a disk chain into one layer (on top of the base image) once it gets

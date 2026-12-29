@@ -83,9 +83,9 @@ docker export "$cid" | docker run --rm -i --platform linux/amd64 --user 0 --netw
 docker rm -f "$cid" >/dev/null
 cid=''
 
-log "converting to qcow2"
+log "converting to qcow2 (compression: $ORB_DISK_COMPRESSION)"
 lid=$(newid)
-"$QEMU_IMG" convert -f raw -O qcow2 -o cluster_size=65536 "$work/root.raw" "$(layer_path "$lid").tmp"
+layer_convert raw "$work/root.raw" "$(layer_path "$lid").tmp"
 mv "$(layer_path "$lid").tmp" "$(layer_path "$lid")"
 layer_meta "$lid" image "$image@$digest"
 

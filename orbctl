@@ -14,7 +14,7 @@ usage: orbctl <command> [args]
   bootstrap ORB                       run `amp orb bootstrap` (needs ORB_TOKEN)
 
   save ORB SNAP [--memory]            freeze the orb's current disk (and RAM) as
-                                      snapshot SNAP; works live, no disk copy
+                                      snapshot SNAP; works live
   fork SRC NEW [--memory] [--type T] [--no-start]
                                       new orb from snapshot SRC, or from the
                                       current state of orb SRC

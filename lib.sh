@@ -17,9 +17,9 @@
 # Runtime ($ORBS_RUN, short path because of the 108-byte unix socket limit):
 #   <hash>/qmp.sock qga.sock serial.sock qemu.pid
 #
-# Saving a state never copies a disk: the orb's top overlay is turned into a
-# new read-only layer and the orb continues on a fresh, empty overlay on top
-# of it. Forks are just more overlays on the same layer.
+# Saving a state never copies a whole disk: the orb's top overlay is turned
+# into a new read-only layer (then compressed) and the orb continues on a fresh,
+# empty overlay on top of it. Forks are just more overlays on the same layer.
 
 set -euo pipefail
 shopt -s nullglob
@@ -110,10 +110,38 @@ layer_meta() { # layer_meta LID KIND ORIGIN
 	chmod 0444 "$(layer_path "$lid")"
 }
 
+# layer_convert SRC_FMT SRC DST [BACKING] -- write SRC as a new qcow2 file,
+# compressed per ORB_DISK_COMPRESSION. With BACKING, only the data in SRC's own
+# top layer is copied, so BACKING must be what SRC is directly backed by.
+layer_convert() {
+	local opts=(-o cluster_size=65536)
+	[[ $ORB_DISK_COMPRESSION == none ]] ||
+		opts=(-c -W -o "cluster_size=65536,compression_type=$ORB_DISK_COMPRESSION")
+	[[ -z ${4-} ]] || opts+=(-B "$4" -F qcow2)
+	"$QEMU_IMG" convert -U -f "$1" -O qcow2 "${opts[@]}" "$2" "$3" >&2 &&
+		sync "$3" # qemu-img does not flush; callers may drop the source
+}
+
+# Compress a frozen layer in place. The contents stay the same, so overlays and
+# memory images on top of it remain valid; a VM that has the old file open keeps
+# using it (and its disk space) until it exits. On failure the layer is kept.
+layer_compress() {
+	local file tmp
+	[[ $ORB_DISK_COMPRESSION != none ]] || return 0
+	file=$(layer_path "$1")
+	tmp=$file.tmp
+	if layer_convert qcow2 "$file" "$tmp" "$(backing_of "$file")" && chmod 0444 "$tmp"; then
+		mv -f "$tmp" "$file"
+	else
+		log "warning: could not compress layer $1; keeping it uncompressed"
+		rm -f "$tmp"
+	fi
+}
+
 # If the chain under LID is deeper than ORB_MAX_CHAIN, write a new layer that
 # holds everything above the base image and print its ID; otherwise print LID.
 maybe_flatten() {
-	local lid=$1 file depth base flat
+	local lid=$1 file depth base flat tmp
 	file=$(layer_path "$lid")
 	depth=$(chain_depth "$file")
 	if ((depth <= ORB_MAX_CHAIN)); then
@@ -123,9 +151,16 @@ maybe_flatten() {
 	base=$(chain "$file" | tail -1)
 	flat=$(newid)
 	log "flattening $depth-deep chain of layer $lid onto $(layer_id "$base")"
-	"$QEMU_IMG" convert -U -f qcow2 -O qcow2 -B "$base" -F qcow2 "$file" "$(layer_path "$flat").tmp" >&2
-	mv "$(layer_path "$flat").tmp" "$(layer_path "$flat")"
+	# rebase pulls in the data of the intermediate layers; `convert -B` alone
+	# would silently drop it.
+	tmp=$(layer_path "$flat").tmp
+	cp --reflink=auto --sparse=always "$file" "$tmp"
+	chmod 0644 "$tmp"
+	"$QEMU_IMG" rebase -f qcow2 -F qcow2 -b "$base" "$tmp" >&2
+	sync "$tmp"
+	mv "$tmp" "$(layer_path "$flat")"
 	layer_meta "$flat" flattened "$lid"
+	layer_compress "$flat"
 	printf '%s' "$flat"
 }
 
@@ -289,34 +324,39 @@ _sess_close() {
 	_S_PID=''
 }
 
-# _sess_req JSON TIMEOUT -> prints .return; non-zero on error/timeout.
+# _sess_req JSON TIMEOUT [EVENT] -> prints .return or the requested event.
 _sess_req() {
-	local req=$1 t=${2:-30} id line left end
+	local req=$1 t=${2:-30} event=${3-} id line left end
 	id=r$RANDOM$RANDOM
 	printf '%s\n' "$(jq -c --arg id "$id" '. + {id:$id}' <<<"$req")" >&"$_S_IN" || return 1
 	end=$((SECONDS + t))
 	while :; do
 		left=$((end - SECONDS))
-		((left > 0)) || { log "timeout waiting for reply to $(jq -r .execute <<<"$req")"; return 124; }
+		((left > 0)) || { log "timeout waiting for ${event:-reply to $(jq -r .execute <<<"$req")}"; return 124; }
 		IFS= read -r -t "$left" -u "$_S_OUT" line || { ((left = end - SECONDS)); ((left > 0)) && return 1; continue; }
 		line=${line//$'\xff'/}
+		if [[ -n $event && $line == *'"event"'* ]] && jq -e --arg e "$event" '.event == $e' <<<"$line" >/dev/null; then
+			printf '%s\n' "$line"
+			return 0
+		fi
 		[[ $line == *"\"$id\""* ]] || continue
 		if jq -e 'has("error")' <<<"$line" >/dev/null; then
 			log "$(jq -r .execute <<<"$req"): $(jq -r '.error.desc' <<<"$line")"
 			return 1
 		fi
+		[[ -z $event ]] || continue
 		jq -c '.return' <<<"$line"
 		return 0
 	done
 }
 
-# qmp JSON [TIMEOUT]
+# qmp JSON [TIMEOUT] [EVENT]
 qmp() {
 	local line rc=1
 	_sess_open "$QMP_SOCK" || { log "QMP socket missing"; return 1; }
 	if IFS= read -r -t 10 -u "$_S_OUT" line && [[ $line == *QMP* ]] &&
 		_sess_req '{"execute":"qmp_capabilities"}' 10 >/dev/null; then
-		_sess_req "$1" "${2:-30}" && rc=0
+		_sess_req "$1" "${2:-30}" "${3-}" && rc=0
 	fi
 	_sess_close
 	return $rc
@@ -519,6 +559,26 @@ orb_up() {
 	wait_guest
 }
 
+# A stopped QEMU process alone does not prove the guest shut down cleanly.
+orb_shutdown_for_snapshot() {
+	local pid event i
+	if ! orb_running; then
+		orb_up
+	fi
+	pid=$(orb_pid) || die "VM exited before guest shutdown could be verified"
+	# A running guest's disk may already have diverged from any saved RAM.
+	rm -f "$ODIR"/memory.state "$ODIR"/memory.state.zst
+	if ! event=$(qmp '{"execute":"system_powerdown"}' 60 SHUTDOWN) ||
+		! jq -e '.data.guest == true and .data.reason == "guest-shutdown"' <<<"$event" >/dev/null; then
+		die "clean guest shutdown not confirmed; snapshot not taken"
+	fi
+	for ((i = 0; i < 50; i++)); do
+		kill -0 "$pid" 2>/dev/null || return 0
+		sleep 0.2
+	done
+	die "QEMU did not exit after guest shutdown; snapshot not taken"
+}
+
 # Stop the VM, keeping its disk and (optionally) its RAM.
 orb_down() {
 	local save_mem=${1:-$ORB_SAVE_MEMORY} pid i
@@ -542,19 +602,22 @@ orb_down() {
 
 # Freeze the stopped orb's disk (and RAM if MEMORY=1) under snapshot NAME.
 snapshot_offline() {
-	local name=$1 want_mem=$2 sd top lid parent tmp m
+	local name=$1 want_mem=$2 sd top lid frozen parent tmp m
 	sd=$(snap_dir "$name")
 	top=$(readlink -f "$ODIR/disk.qcow2")
 	parent=$(backing_of "$top")
-	if snap_exists "$name" && [[ $(kv_get "$sd/snap.env" LAYER) == "$(layer_id "$parent")" ]] && overlay_empty "$top"; then
+	if snap_exists "$name" && [[ $(kv_get "$sd/snap.env" LAYER) == "$(layer_id "$parent")" ]] &&
+		[[ $want_mem == 1 || $(kv_get "$sd/snap.env" MEMORY) == 0 ]] && overlay_empty "$top"; then
 		log "snapshot $name already up to date"
 		return 0
 	fi
 	lid=$(newid)
 	mv "$top" "$(layer_path "$lid")"
 	layer_meta "$lid" delta "orb:$ORB_ID"
+	frozen=$lid
 	lid=$(maybe_flatten "$lid")
 	orb_new_top "$(layer_path "$lid")"
+	[[ $lid != "$frozen" ]] || layer_compress "$lid" # flattened ones already are
 	m=''
 	if [[ $want_mem == 1 ]]; then m=$(memstate) || m=''; fi
 	snap_write "$name" "$lid" "$m"
@@ -562,7 +625,7 @@ snapshot_offline() {
 
 # Live snapshot of a running orb: brief pause, no disk copy.
 snapshot_live() {
-	local name=$1 want_mem=$2 top lid newtop node m='' tmpd=''
+	local name=$1 want_mem=$2 top lid frozen newtop node m='' tmpd=''
 	top=$(readlink -f "$ODIR/disk.qcow2")
 	guest_exec -t 30 -- /bin/sync >/dev/null 2>&1 || true
 	qmp '{"execute":"stop"}' >/dev/null
@@ -596,7 +659,9 @@ snapshot_live() {
 	qmp '{"execute":"cont"}' >/dev/null
 	layer_meta "$lid" delta "orb:$ORB_ID"
 	guest_set_time
+	frozen=$lid
 	[[ -n $m ]] || lid=$(maybe_flatten "$lid") # memory images need the exact layer
+	layer_compress "$frozen" # the orb stays on this one even if it was flattened
 	snap_write "$name" "$lid" "$m"
 	[[ -z $tmpd ]] || rm -rf "$tmpd"
 }

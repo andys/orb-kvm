@@ -12,7 +12,7 @@
 #   ORB_TYPE       spawn: orb type name -> CPUs/RAM (see config.sh)
 #   ORB_TOKEN, AMP_URL  spawn: passed to `amp orb bootstrap` in the guest
 #
-# Every operation is idempotent and serialized per orb.
+# Operations are serialized per orb.
 source "$(dirname "$(readlink -f "$0")")/lib.sh"
 need "$QEMU" "$QEMU_IMG" socat jq flock
 
@@ -41,9 +41,11 @@ pause)
 		log "no such orb; nothing to pause"
 		exit 0
 	fi
-	orb_down
 	if [[ -n ${ORB_SNAPSHOT_ID-} ]]; then
-		snapshot_offline "$ORB_SNAPSHOT_ID" "$ORB_SNAPSHOT_MEMORY"
+		orb_shutdown_for_snapshot
+		snapshot_offline "$ORB_SNAPSHOT_ID" 0
+	else
+		orb_down
 	fi
 	log "paused"
 	;;

@@ -7,7 +7,7 @@ Here is how it compares with the examples in Amp's docs:
 
 | | Memory | Disk | Project snapshots |
 |---|---|---|---|
-| this | Yes (RAM saved on pause) | Yes | Yes, as COW layers on one host |
+| this | Yes (RAM saved on pause without a snapshot) | Yes | Yes, as COW layers on one host |
 
 Measured on this host: cold boot to guest agent takes about 4 s, pause with RAM
 saved takes about 2 s, and resume takes about 4 s. A live snapshot with RAM
@@ -70,21 +70,29 @@ orbs/<orb>/disk.qcow2 -> top-*.qcow2   the orb's only writable overlay
 snapshots/<key>/snap.env name -> layer (+ memory.state.zst, vm.env)
 ```
 
-Saving a state never copies a disk. The orb's top overlay is renamed into
+Saving a state never copies a whole disk. The orb's top overlay is renamed into
 `layers/` (or hard-linked while the VM keeps running, using QMP
 `blockdev-snapshot`). The orb then continues on a new, empty overlay on top
 of it. A fork is another empty overlay on the same layer. Deleting an orb
 removes only its own overlay. Chains deeper than `ORB_MAX_CHAIN` are
 flattened onto the base image when a snapshot is taken.
 
-**Memory.** On `pause`, the dispatcher flushes guest file systems, stops the
-VM, saves RAM through QEMU migration to `memory.state.zst` (only touched
-pages, zstd-compressed), and exits QEMU. The next `spawn` starts QEMU with
+Read-only layers are compressed (`ORB_DISK_COMPRESSION`: `zstd` by default,
+`zlib` or `none`): base images when built, deltas right after they are frozen.
+For a live save this happens after the VM is running again, and the space of
+the uncompressed delta is freed only once that VM exits. Writable overlays
+stay uncompressed, since qcow2 can't rewrite compressed clusters in place.
+Existing layers are not converted; `./build-image.sh --force` builds a
+compressed base for new orbs.
+
+**Memory.** On `pause` without a snapshot ID, the dispatcher attempts to sync the
+guest, stops the VM, saves RAM through QEMU migration to `memory.state.zst`
+(only touched pages, zstd-compressed), and exits QEMU. The next `spawn` starts QEMU with
 `-incoming`, so processes, tmux, portals and the desktop keep running. It
 then deletes the RAM file (the disk diverges from it from then on) and
 corrects the guest clock. If the restore fails, for example after a QEMU
 upgrade that broke compatibility, it cold-boots from the same disk. Set
-`ORB_SAVE_MEMORY=0` to always shut down cleanly instead.
+`ORB_SAVE_MEMORY=0` to request a guest shutdown instead of saving RAM.
 
 **Dispatch contract.**
 
@@ -98,18 +106,23 @@ upgrade that broke compatibility, it cold-boots from the same disk. Set
   setup log. After a resume from RAM, the previous bootstrap is still
   alive and reconnects to the thread by itself. The new one exits as a
   duplicate, and the dispatcher reports this as success.
-- `pause` saves RAM (above). With `ORB_SNAPSHOT_ID` set, it also freezes
-  the disk into a snapshot layer. Repeating it is a no-op.
+- `pause` without `ORB_SNAPSHOT_ID` saves RAM by default (above). With
+  `ORB_SNAPSHOT_ID` set, it shuts down the guest and waits for QEMU to confirm
+  guest power-off and exit before saving a disk-only snapshot. If the orb is
+  already stopped, it starts the guest first so shutdown can be verified.
+  If shutdown cannot be confirmed, the snapshot request fails without
+  forcibly stopping the VM. The next spawn after a snapshot cold-boots.
 - `delete` kills QEMU and removes the orb's overlay.
 
-All three are safe to repeat and are serialized per orb with `flock`.
+All three are serialized per orb with `flock`.
 
 `ORB_TYPE` maps to `ORB_TYPES` in `config.sh` (`small` 2/4G, `medium`
 4/8G, `large` 8/16G; the default is 4/8G).
 
-Project snapshots are disk-only by default (`ORB_SNAPSHOT_MEMORY=0`). A RAM
-fork of a prepared orb would also revive the old thread's `amp orb
-bootstrap`.
+The dispatcher creates disk-only project snapshots. `ORB_SNAPSHOT_MEMORY=1`
+allows it to resume RAM from an existing memory snapshot, such as one made by
+`orbctl save --memory`. That also revives the source orb's processes, including
+its `amp orb bootstrap`.
 
 **Networking.** Networking uses QEMU user-mode NAT (slirp): outbound only
 and isolated per VM, with no bridges, root access or inbound ports. That's
@@ -122,7 +135,7 @@ all orbs need, since everything else goes through Amp's tunnel.
 ./orbctl start dev --type large            # a VM not tied to Amp
 ./orbctl exec dev -- git --version         # as the image user (-r for root)
 ./orbctl console dev                       # serial console, Ctrl-] to quit
-./orbctl save dev before-upgrade --memory  # live, no disk copy
+./orbctl save dev before-upgrade --memory  # live
 ./orbctl fork before-upgrade dev2 --memory # new VM resumes from the same state
 ./orbctl fork amp-T-1234 experiment        # fork an orb's current disk
 ./orbctl restore dev before-upgrade        # roll back (add --memory for RAM)
